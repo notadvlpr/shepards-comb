@@ -1,6 +1,6 @@
 # Shepard's Comb
 
-A dual-mode **Shepard-Wrapped Barberpole Phaser & Pitch-Stable Spectral Flanger** built in [Cmajor](https://cmajor.dev/).
+A dual-mode **Barberpole Phaser & Spectral Flanger** built in [Cmajor](https://cmajor.dev/).
 
 Derived from the architecture behind my **PrismaRing** patch, **Shepard's Comb** pairs a real-time 64-stage Shepard-wrapped all-pass filter bank with a 2048-point STFT phase-coherent spectral comb engine—complete with bidirectional sweep rates, stereo phase offsetting, and an interactive log-frequency response analyzer. Generated with **Gemini 4 Hydrogen**.
 
