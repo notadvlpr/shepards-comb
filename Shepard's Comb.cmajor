@@ -1,0 +1,695 @@
+namespace BarberpoleDSP
+{
+    const float PI = 3.14159265358979323846f;
+    const float TWO_PI = 6.28318530717958647692f;
+    const float LN2 = 0.69314718055994530942f;
+    const float INV_LN2 = 1.44269504088896340736f;
+    const int FFT_SIZE = 2048;
+    const int HALF_FFT = 1024;
+    const int HOP_SIZE = 512;
+    const int FFT_BITS = 11;
+    const int MAX_STAGES = 64;
+
+    float clampf(float v, float lo, float hi)
+    {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+
+    int clampi(int v, int lo, int hi)
+    {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+
+    float exp2f(float x)
+    {
+        return exp(x * LN2);
+    }
+
+    float log2f(float x)
+    {
+        return log(x) * INV_LN2;
+    }
+
+    float fractf(float x)
+    {
+        return x - floor(x);
+    }
+}
+
+// ============================================================================
+// Top-Level Audio Graph
+// ============================================================================
+graph BarberpoleFX [[ main ]]
+{
+    input stream float<2> in;
+    output stream float<2> out;
+
+    input event int mode [[ name: "Mode", min: 0, max: 1, init: 0, text: "Shepard Phaser|Spectral Flanger" ]];
+    input event float cutoff [[ name: "Cutoff", min: 20.0f, max: 20000.0f, init: 420.0f, unit: "Hz" ]];
+    input event float width [[ name: "Width", min: 0.0f, max: 1.0f, init: 0.75f ]];
+    input event float teeth [[ name: "Teeth", min: 0.0f, max: 1.0f, init: 0.35f ]];
+    input event float rate [[ name: "Rate", min: -4.0f, max: 4.0f, init: 0.35f, unit: "Hz" ]];
+    input event float feedback [[ name: "Feedback", min: -0.90f, max: 0.90f, init: 0.65f ]];
+    input event float tilt [[ name: "Tilt", min: -1.0f, max: 1.0f, init: -0.25f ]];
+    input event float morph [[ name: "Morph", min: 0.0f, max: 1.0f, init: 0.0f ]];
+    input event float stereoPhase [[ name: "Stereo Phase", min: -0.5f, max: 0.5f, init: 0.25f ]];
+    input event float mix [[ name: "Mix", min: 0.0f, max: 1.0f, init: 1.0f ]];
+
+    node shepardPhaser = ShepardPhaserProcessor;
+    node mode0Delay = DelayLine2048;
+    node spectralFlanger = SpectralFFTProcessor;
+    node dryDelay = DelayLine2048;
+    node mixer = BarberpoleMixer;
+
+    connection
+    {
+        mode -> mixer.mode;
+        cutoff -> shepardPhaser.cutoff, spectralFlanger.cutoff;
+        width -> shepardPhaser.width, spectralFlanger.width;
+        teeth -> shepardPhaser.teeth, spectralFlanger.teeth;
+        rate -> shepardPhaser.rate, spectralFlanger.rate;
+        feedback -> shepardPhaser.feedback, spectralFlanger.feedback;
+        tilt -> shepardPhaser.tilt, spectralFlanger.tilt;
+        morph -> shepardPhaser.morph, spectralFlanger.morph;
+        stereoPhase -> shepardPhaser.stereoPhase, spectralFlanger.stereoPhase;
+        mix -> spectralFlanger.mix, mixer.mix;
+
+        in -> shepardPhaser.in;
+        shepardPhaser.out -> mode0Delay.in;
+
+        in -> spectralFlanger.in;
+        in -> dryDelay.in;
+
+        mode0Delay.out -> mixer.mode1In;
+        spectralFlanger.out -> mixer.mode2In;
+        dryDelay.out -> mixer.dryIn;
+
+        mixer.out -> out;
+    }
+}
+
+// ============================================================================
+// Fixed 2048-Sample Latency Alignment Delay Line
+// ============================================================================
+processor DelayLine2048 [[ latency: 2048 ]]
+{
+    input stream float<2> in;
+    output stream float<2> out;
+
+    float<2>[BarberpoleDSP::FFT_SIZE] buffer;
+    wrap<BarberpoleDSP::FFT_SIZE> pos = 0;
+
+    void main()
+    {
+        loop
+        {
+            float<2> delayed = buffer[pos];
+            buffer[pos] = in;
+            out <- delayed;
+            pos++;
+            advance();
+        }
+    }
+}
+
+// ============================================================================
+// Mode 0: Real-Time Shepard-Wrapped All-Pass Barberpole Phaser (Band-Focused)
+// ============================================================================
+processor ShepardPhaserProcessor
+{
+    input stream float<2> in;
+    output stream float<2> out;
+
+    input event float cutoff;
+    input event float width;
+    input event float teeth;
+    input event float rate;
+    input event float feedback;
+    input event float tilt;
+    input event float morph;
+    input event float stereoPhase;
+
+    float targetCutoff = 420.0f;
+    float targetWidth = 0.75f;
+    float targetTeeth = 0.35f;
+    float targetRate = 0.35f;
+    float targetFeedback = 0.65f;
+    float targetTilt = -0.25f;
+    float targetMorph = 0.0f;
+    float targetStereo = 0.25f;
+
+    float smoothCutoff = 420.0f;
+    float smoothWidth = 0.75f;
+    float smoothTeeth = 0.35f;
+    float smoothRate = 0.35f;
+    float smoothFeedback = 0.65f;
+    float smoothTilt = -0.25f;
+    float smoothMorph = 0.0f;
+    float smoothStereo = 0.25f;
+    float smoothAlpha = 0.002f;
+
+    float psi = 0.0f;
+    float<2> fbState = float<2>(0.0f, 0.0f);
+    int coeffUpdateCounter = 0;
+    int cachedStages = 25;
+
+    // 1st-order spectral tilt filter state (pivot at 640 Hz)
+    float tiltB0 = 1.0f;
+    float tiltB1 = 0.0f;
+    float tiltA1 = 0.0f;
+    float<2> tiltX1 = float<2>(0.0f, 0.0f);
+    float<2> tiltY1 = float<2>(0.0f, 0.0f);
+
+    float<2>[BarberpoleDSP::MAX_STAGES] b0;
+    float<2>[BarberpoleDSP::MAX_STAGES] b1;
+    float<2>[BarberpoleDSP::MAX_STAGES] wShep;
+    float<2>[BarberpoleDSP::MAX_STAGES] z1;
+    float<2>[BarberpoleDSP::MAX_STAGES] z2;
+
+    event cutoff (float v)      { targetCutoff = BarberpoleDSP::clampf(v, 20.0f, 20000.0f); }
+    event width (float v)       { targetWidth = BarberpoleDSP::clampf(v, 0.0f, 1.0f); }
+    event teeth (float v)       { targetTeeth = BarberpoleDSP::clampf(v, 0.0f, 1.0f); }
+    event rate (float v)        { targetRate = BarberpoleDSP::clampf(v, -4.0f, 4.0f); }
+    event feedback (float v)    { targetFeedback = BarberpoleDSP::clampf(v, -0.90f, 0.90f); }
+    event tilt (float v)        { targetTilt = BarberpoleDSP::clampf(v, -1.0f, 1.0f); }
+    event morph (float v)       { targetMorph = BarberpoleDSP::clampf(v, 0.0f, 1.0f); }
+    event stereoPhase (float v) { targetStereo = BarberpoleDSP::clampf(v, -0.5f, 0.5f); }
+
+    void init()
+    {
+        float sr = float(processor.frequency);
+        if (sr <= 0.0f)
+            sr = 48000.0f;
+
+        smoothAlpha = 1.0f - exp(-1.0f / (0.010f * sr));
+        updateCoefficients(sr);
+    }
+
+    void updateCoefficients(float sr)
+    {
+        // Teeth controls active APF stage count (4 to 64 stages); Width controls octave span (0.5 to 10 oct) around Cutoff
+        int nStages = BarberpoleDSP::clampi(int(smoothTeeth * 60.0f + 4.0f), 4, BarberpoleDSP::MAX_STAGES);
+        float invStages = 1.0f / float(nStages);
+        float bandOctaves = 0.5f + smoothWidth * 9.5f;
+        float maxFreq = 0.48f * sr;
+
+        float psiL = psi;
+        float psiR = BarberpoleDSP::fractf(psi + smoothStereo);
+
+        for (int i = 0; i < nStages; ++i)
+        {
+            float baseOffset = float(i) * invStages;
+
+            float uL = BarberpoleDSP::fractf(baseOffset + psiL);
+            float uR = BarberpoleDSP::fractf(baseOffset + psiR);
+
+            float fL = BarberpoleDSP::clampf(smoothCutoff * BarberpoleDSP::exp2f(bandOctaves * (uL - 0.5f)), 20.0f, maxFreq);
+            float fR = BarberpoleDSP::clampf(smoothCutoff * BarberpoleDSP::exp2f(bandOctaves * (uR - 0.5f)), 20.0f, maxFreq);
+
+            float wL = 0.5f * (1.0f - cos(BarberpoleDSP::TWO_PI * uL));
+            float wR = 0.5f * (1.0f - cos(BarberpoleDSP::TWO_PI * uR));
+
+            float qL = 0.707f + smoothMorph * 7.293f * wL;
+            float qR = 0.707f + smoothMorph * 7.293f * wR;
+
+            float w0L = BarberpoleDSP::TWO_PI * fL / sr;
+            float w0R = BarberpoleDSP::TWO_PI * fR / sr;
+
+            float alphaL = sin(w0L) / (2.0f * qL);
+            float alphaR = sin(w0R) / (2.0f * qR);
+
+            float invA0L = 1.0f / (1.0f + alphaL);
+            float invA0R = 1.0f / (1.0f + alphaR);
+
+            float b0L = (1.0f - alphaL) * invA0L;
+            float b0R = (1.0f - alphaR) * invA0R;
+
+            float b1L = (-2.0f * cos(w0L)) * invA0L;
+            float b1R = (-2.0f * cos(w0R)) * invA0R;
+
+            b0[i] = float<2>(b0L, b0R);
+            b1[i] = float<2>(b1L, b1R);
+            wShep[i] = float<2>(wL, wR);
+        }
+
+        for (int i = nStages; i < cachedStages; ++i)
+        {
+            z1[i] = float<2>(0.0f, 0.0f);
+            z2[i] = float<2>(0.0f, 0.0f);
+        }
+
+        cachedStages = nStages;
+
+        // Update 1st-order bilinear spectral tilt filter centered at 640 Hz (±9 dB tilt)
+        float tiltGain = BarberpoleDSP::exp2f(smoothTilt * 1.5f);
+        float kPivot = tan(BarberpoleDSP::PI * 640.0f / sr);
+        float sqrtG = sqrt(tiltGain);
+        float invSqrtG = 1.0f / sqrtG;
+
+        float a0 = kPivot * invSqrtG + 1.0f;
+        float invA0 = 1.0f / a0;
+        tiltB0 = (kPivot * sqrtG + 1.0f) * invA0;
+        tiltB1 = (kPivot * sqrtG - 1.0f) * invA0;
+        tiltA1 = (kPivot * invSqrtG - 1.0f) * invA0;
+    }
+
+    void main()
+    {
+        float sr = float(processor.frequency);
+        if (sr <= 0.0f)
+            sr = 48000.0f;
+
+        float invSr = 1.0f / sr;
+        float<2> antiDenormal = float<2>(1e-25f, -1e-25f);
+
+        loop
+        {
+            smoothCutoff += smoothAlpha * (targetCutoff - smoothCutoff);
+            smoothWidth += smoothAlpha * (targetWidth - smoothWidth);
+            smoothTeeth += smoothAlpha * (targetTeeth - smoothTeeth);
+            smoothRate += smoothAlpha * (targetRate - smoothRate);
+            smoothFeedback += smoothAlpha * (targetFeedback - smoothFeedback);
+            smoothTilt += smoothAlpha * (targetTilt - smoothTilt);
+            smoothMorph += smoothAlpha * (targetMorph - smoothMorph);
+            smoothStereo += smoothAlpha * (targetStereo - smoothStereo);
+
+            // Advance unidirectional barberpole phase accumulator
+            psi += smoothRate * invSr;
+            if (psi >= 1.0f) psi -= 1.0f;
+            if (psi < 0.0f)  psi += 1.0f;
+
+            if (coeffUpdateCounter == 0)
+                updateCoefficients(sr);
+
+            coeffUpdateCounter = (coeffUpdateCounter + 1) & 7;
+
+            // Soft-clipped global feedback loop
+            float<2> clippedFb = float<2>(tanh(fbState[0]), tanh(fbState[1]));
+            float<2> x = in + smoothFeedback * clippedFb;
+
+            for (int i = 0; i < cachedStages; ++i)
+            {
+                float<2> yApf = b0[i] * x + z1[i];
+                z1[i] = b1[i] * (x - yApf) + z2[i] + antiDenormal;
+                z2[i] = x - b0[i] * yApf;
+                x = x + wShep[i] * (yApf - x);
+            }
+
+            fbState = x;
+
+            // Apply spectral tilt filter to wet phaser output
+            float<2> yTilted = tiltB0 * x + tiltB1 * tiltX1 - tiltA1 * tiltY1 + antiDenormal;
+            tiltX1 = x;
+            tiltY1 = yTilted;
+
+            out <- yTilted;
+            advance();
+        }
+    }
+}
+
+// ============================================================================
+// Mode 1: Pitch-Stable STFT Spectral Barberpole Flanger / Morphing Comb
+// ============================================================================
+processor SpectralFFTProcessor [[ latency: 2048 ]]
+{
+    input stream float<2> in;
+    output stream float<2> out;
+
+    input event float cutoff;
+    input event float width;
+    input event float teeth;
+    input event float rate;
+    input event float feedback;
+    input event float tilt;
+    input event float morph;
+    input event float stereoPhase;
+    input event float mix;
+
+    float targetCutoff = 420.0f;
+    float targetWidth = 0.75f;
+    float targetTeeth = 0.35f;
+    float targetRate = 0.35f;
+    float targetFeedback = 0.65f;
+    float targetTilt = -0.25f;
+    float targetMorph = 0.0f;
+    float targetStereo = 0.25f;
+    float targetMix = 1.0f;
+
+    float smoothCutoff = 420.0f;
+    float smoothWidth = 0.75f;
+    float smoothTeeth = 0.35f;
+    float smoothRate = 0.35f;
+    float smoothFeedback = 0.65f;
+    float smoothTilt = -0.25f;
+    float smoothMorph = 0.0f;
+    float smoothStereo = 0.25f;
+    float smoothMix = 1.0f;
+    float smoothAlpha = 0.002f;
+
+    float psi = 0.0f;
+
+    float<2>[BarberpoleDSP::FFT_SIZE] inputRing;
+    float<2>[BarberpoleDSP::FFT_SIZE] outputRing;
+    wrap<BarberpoleDSP::FFT_SIZE> writePos = 0;
+    wrap<BarberpoleDSP::FFT_SIZE> readPos = 0;
+    int hopCounter = 0;
+
+    float[BarberpoleDSP::FFT_SIZE] hannWindow;
+    float[BarberpoleDSP::HALF_FFT] twiddleCos;
+    float[BarberpoleDSP::HALF_FFT] twiddleSin;
+    int[BarberpoleDSP::FFT_SIZE] bitRev;
+
+    float[BarberpoleDSP::FFT_SIZE] fftRe;
+    float[BarberpoleDSP::FFT_SIZE] fftIm;
+
+    event cutoff (float v)      { targetCutoff = BarberpoleDSP::clampf(v, 20.0f, 20000.0f); }
+    event width (float v)       { targetWidth = BarberpoleDSP::clampf(v, 0.0f, 1.0f); }
+    event teeth (float v)       { targetTeeth = BarberpoleDSP::clampf(v, 0.0f, 1.0f); }
+    event rate (float v)        { targetRate = BarberpoleDSP::clampf(v, -4.0f, 4.0f); }
+    event feedback (float v)    { targetFeedback = BarberpoleDSP::clampf(v, -0.90f, 0.90f); }
+    event tilt (float v)        { targetTilt = BarberpoleDSP::clampf(v, -1.0f, 1.0f); }
+    event morph (float v)       { targetMorph = BarberpoleDSP::clampf(v, 0.0f, 1.0f); }
+    event stereoPhase (float v) { targetStereo = BarberpoleDSP::clampf(v, -0.5f, 0.5f); }
+    event mix (float v)         { targetMix = BarberpoleDSP::clampf(v, 0.0f, 1.0f); }
+
+    void init()
+    {
+        float sr = float(processor.frequency);
+        if (sr <= 0.0f)
+            sr = 48000.0f;
+
+        smoothAlpha = 1.0f - exp(-1.0f / (0.010f * sr));
+
+        // Periodic Hann window
+        for (int n = 0; n < BarberpoleDSP::FFT_SIZE; ++n)
+            hannWindow[n] = 0.5f * (1.0f - cos(BarberpoleDSP::TWO_PI * float(n) / float(BarberpoleDSP::FFT_SIZE)));
+
+        // Twiddle factors
+        for (int k = 0; k < BarberpoleDSP::HALF_FFT; ++k)
+        {
+            float angle = BarberpoleDSP::TWO_PI * float(k) / float(BarberpoleDSP::FFT_SIZE);
+            twiddleCos[k] = cos(angle);
+            twiddleSin[k] = sin(angle);
+        }
+
+        // Bit-reversal permutation table
+        for (int i = 0; i < BarberpoleDSP::FFT_SIZE; ++i)
+        {
+            int rev = 0;
+            int x = i;
+            for (int b = 0; b < BarberpoleDSP::FFT_BITS; ++b)
+            {
+                rev = (rev << 1) | (x & 1);
+                x = x >> 1;
+            }
+            bitRev[i] = rev;
+        }
+    }
+
+    void runFFT(bool inverse)
+    {
+        for (int i = 0; i < BarberpoleDSP::FFT_SIZE; ++i)
+        {
+            int j = bitRev[i];
+            if (i < j)
+            {
+                float tmpRe = fftRe[i];
+                float tmpIm = fftIm[i];
+                fftRe[i] = fftRe[j];
+                fftIm[i] = fftIm[j];
+                fftRe[j] = tmpRe;
+                fftIm[j] = tmpIm;
+            }
+        }
+
+        for (int s = 1; s <= BarberpoleDSP::FFT_BITS; ++s)
+        {
+            int halfSize = 1 << (s - 1);
+            int fullSize = halfSize << 1;
+            int step = BarberpoleDSP::FFT_SIZE / fullSize;
+
+            for (int blockStart = 0; blockStart < BarberpoleDSP::FFT_SIZE; blockStart += fullSize)
+            {
+                for (int k = 0; k < halfSize; ++k)
+                {
+                    int twIdx = k * step;
+                    float wRe = twiddleCos[twIdx];
+                    float wIm = inverse ? twiddleSin[twIdx] : -twiddleSin[twIdx];
+
+                    int evenIdx = blockStart + k;
+                    int oddIdx = evenIdx + halfSize;
+
+                    float oRe = fftRe[oddIdx];
+                    float oIm = fftIm[oddIdx];
+
+                    float tRe = wRe * oRe - wIm * oIm;
+                    float tIm = wRe * oIm + wIm * oRe;
+
+                    float eRe = fftRe[evenIdx];
+                    float eIm = fftIm[evenIdx];
+
+                    fftRe[evenIdx] = eRe + tRe;
+                    fftIm[evenIdx] = eIm + tIm;
+                    fftRe[oddIdx]  = eRe - tRe;
+                    fftIm[oddIdx]  = eIm - tIm;
+                }
+            }
+        }
+    }
+
+    void processFrame(float sr)
+    {
+        // Teeth controls comb tooth density (0.5x to 16x); Width focuses the comb band around Cutoff
+        float toothDensity = 0.5f + smoothTeeth * 15.5f;
+        float halfBandOct = 0.25f + smoothWidth * 4.75f;
+        float invHalfBandOct = 1.0f / halfBandOct;
+        bool fullBand = (smoothWidth >= 0.995f);
+
+        float invCutoff = 1.0f / smoothCutoff;
+        float baseG = smoothFeedback;
+        float binFreqStep = sr / float(BarberpoleDSP::FFT_SIZE);
+        float olaScale = 2.0f / (3.0f * float(BarberpoleDSP::FFT_SIZE));
+
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            // 1. Windowed analysis frame extraction from circular input buffer
+            for (int n = 0; n < BarberpoleDSP::FFT_SIZE; ++n)
+            {
+                wrap<BarberpoleDSP::FFT_SIZE> inIdx = wrap<BarberpoleDSP::FFT_SIZE>(int(writePos) + n);
+                float<2> s = inputRing[inIdx];
+                fftRe[n] = s[ch] * hannWindow[n];
+                fftIm[n] = 0.0f;
+            }
+
+            // 2. Forward Radix-2 FFT
+            runFFT(false);
+
+            // 3. Complex Periodic Comb Transfer Function with Cutoff, Width Window & Spectral Tilt
+            float psiCh = (ch == 0) ? psi : BarberpoleDSP::fractf(psi + smoothStereo);
+
+            // DC (k = 0)
+            float distOctDC = abs(BarberpoleDSP::log2f(20.0f * invCutoff)) * invHalfBandOct;
+            float bandWinDC = fullBand ? 1.0f : (distOctDC >= 1.0f ? 0.0f : 0.5f * (1.0f + cos(BarberpoleDSP::PI * distOctDC)));
+            float mixDC = smoothMix * bandWinDC;
+            float gDC = baseG * (smoothTilt > 0.0f ? (1.0f - 0.70f * smoothTilt) : 1.0f);
+            float numGainDC = 1.0f - abs(gDC);
+            float envTiltDC = BarberpoleDSP::exp2f(-1.0f * smoothTilt);
+            float thetaDC = -BarberpoleDSP::TWO_PI * psiCh;
+            float denReDC = 1.0f - gDC * cos(thetaDC);
+            float denImDC = gDC * sin(thetaDC);
+            float hReDC = envTiltDC * denReDC * (numGainDC / (denReDC * denReDC + denImDC * denImDC + 1e-9f));
+            fftRe[0] *= (1.0f - mixDC) + mixDC * hReDC;
+            fftIm[0] = 0.0f;
+
+            // Nyquist (k = HALF_FFT)
+            float nyqFreq = 0.5f * sr;
+            float distOctNyq = abs(BarberpoleDSP::log2f(nyqFreq * invCutoff)) * invHalfBandOct;
+            float bandWinNyq = fullBand ? 1.0f : (distOctNyq >= 1.0f ? 0.0f : 0.5f * (1.0f + cos(BarberpoleDSP::PI * distOctNyq)));
+            float mixNyq = smoothMix * bandWinNyq;
+            float pLinNyq = nyqFreq * invCutoff;
+            float pLogNyq = BarberpoleDSP::log2f(nyqFreq * invCutoff);
+            float pNyq = (1.0f - smoothMorph) * pLinNyq + smoothMorph * pLogNyq;
+            float gNyq = baseG * (smoothTilt < 0.0f ? (1.0f + 0.70f * smoothTilt) : 1.0f);
+            float numGainNyq = 1.0f - abs(gNyq);
+            float envTiltNyq = BarberpoleDSP::exp2f(1.0f * smoothTilt);
+            float thetaNyq = BarberpoleDSP::TWO_PI * (toothDensity * pNyq - psiCh);
+            float denReNyq = 1.0f - gNyq * cos(thetaNyq);
+            float denImNyq = gNyq * sin(thetaNyq);
+            float hReNyq = envTiltNyq * denReNyq * (numGainNyq / (denReNyq * denReNyq + denImNyq * denImNyq + 1e-9f));
+            fftRe[BarberpoleDSP::HALF_FFT] *= (1.0f - mixNyq) + mixNyq * hReNyq;
+            fftIm[BarberpoleDSP::HALF_FFT] = 0.0f;
+
+            for (int k = 1; k < BarberpoleDSP::HALF_FFT; ++k)
+            {
+                float fk = float(k) * binFreqStep;
+                float fkClamped = fk < 20.0f ? 20.0f : fk;
+
+                // Width windows the comb effect around Cutoff when < 100%
+                float octRel = BarberpoleDSP::log2f(fkClamped * invCutoff);
+                float distOct = abs(octRel) * invHalfBandOct;
+                float bandWin = fullBand ? 1.0f : (distOct >= 1.0f ? 0.0f : 0.5f * (1.0f + cos(BarberpoleDSP::PI * distOct)));
+                float effMix = smoothMix * bandWin;
+
+                // Cutoff shifts the comb horizontally left or right across the spectrum
+                float pLin = fk * invCutoff;
+                float pLog = octRel;
+                float p = (1.0f - smoothMorph) * pLin + smoothMorph * pLog;
+
+                // Normalized log-frequency coordinate s in [0, 1] across 20 Hz .. 20.48 kHz
+                float sNorm = BarberpoleDSP::clampf(BarberpoleDSP::log2f(fkClamped * 0.05f) * 0.1f, 0.0f, 1.0f);
+
+                // Tilt tapers high-frequency comb resonance when < 0 (Vital Low-High Flange decay)
+                // or low-frequency resonance when > 0, plus applies a smooth ±12 dB spectral slope
+                float resDamp = (smoothTilt < 0.0f)
+                    ? (1.0f + 0.72f * smoothTilt * sNorm)
+                    : (1.0f - 0.72f * smoothTilt * (1.0f - sNorm));
+                float gEff = baseG * resDamp;
+                float numGain = 1.0f - abs(gEff);
+                float envTilt = BarberpoleDSP::exp2f(smoothTilt * 2.0f * (sNorm - 0.5f));
+
+                float theta = BarberpoleDSP::TWO_PI * (toothDensity * p - psiCh);
+                float denRe = 1.0f - gEff * cos(theta);
+                float denIm = gEff * sin(theta);
+                float invDenMagSq = (envTilt * numGain) / (denRe * denRe + denIm * denIm + 1e-9f);
+
+                float hRe = denRe * invDenMagSq;
+                float hIm = -denIm * invDenMagSq;
+
+                float hFinalRe = (1.0f - effMix) + effMix * hRe;
+                float hFinalIm = effMix * hIm;
+
+                float r = fftRe[k];
+                float m = fftIm[k];
+
+                float outRe = r * hFinalRe - m * hFinalIm;
+                float outIm = r * hFinalIm + m * hFinalRe;
+
+                fftRe[k] = outRe;
+                fftIm[k] = outIm;
+
+                // Enforce Hermitian symmetry on negative frequency bin
+                fftRe[BarberpoleDSP::FFT_SIZE - k] = outRe;
+                fftIm[BarberpoleDSP::FFT_SIZE - k] = -outIm;
+            }
+
+            // 4. Inverse Radix-2 FFT
+            runFFT(true);
+
+            // 5. Synthesis Hann window & COLA overlap-add accumulation
+            for (int n = 0; n < BarberpoleDSP::FFT_SIZE; ++n)
+            {
+                float windowed = fftRe[n] * hannWindow[n] * olaScale;
+                wrap<BarberpoleDSP::FFT_SIZE> outIdx = wrap<BarberpoleDSP::FFT_SIZE>(int(readPos) + n);
+                float<2> cur = outputRing[outIdx];
+                if (ch == 0)
+                    outputRing[outIdx] = float<2>(cur[0] + windowed, cur[1]);
+                else
+                    outputRing[outIdx] = float<2>(cur[0], cur[1] + windowed);
+            }
+        }
+    }
+
+    void main()
+    {
+        float sr = float(processor.frequency);
+        if (sr <= 0.0f)
+            sr = 48000.0f;
+
+        float invSr = 1.0f / sr;
+
+        loop
+        {
+            smoothCutoff += smoothAlpha * (targetCutoff - smoothCutoff);
+            smoothWidth += smoothAlpha * (targetWidth - smoothWidth);
+            smoothTeeth += smoothAlpha * (targetTeeth - smoothTeeth);
+            smoothRate += smoothAlpha * (targetRate - smoothRate);
+            smoothFeedback += smoothAlpha * (targetFeedback - smoothFeedback);
+            smoothTilt += smoothAlpha * (targetTilt - smoothTilt);
+            smoothMorph += smoothAlpha * (targetMorph - smoothMorph);
+            smoothStereo += smoothAlpha * (targetStereo - smoothStereo);
+            smoothMix += smoothAlpha * (targetMix - smoothMix);
+
+            // Advance unidirectional barberpole phase accumulator
+            psi += smoothRate * invSr;
+            if (psi >= 1.0f) psi -= 1.0f;
+            if (psi < 0.0f)  psi += 1.0f;
+
+            inputRing[writePos] = in;
+            float<2> y = outputRing[readPos];
+            outputRing[readPos] = float<2>(0.0f, 0.0f);
+
+            writePos++;
+            readPos++;
+            hopCounter++;
+
+            if (hopCounter >= BarberpoleDSP::HOP_SIZE)
+            {
+                hopCounter = 0;
+                processFrame(sr);
+            }
+
+            out <- y;
+            advance();
+        }
+    }
+}
+
+// ============================================================================
+// Clickless Mode Crossfader & Notch-Maximizing Phaser/Flanger Mixer
+// ============================================================================
+processor BarberpoleMixer
+{
+    input stream float<2> mode1In;
+    input stream float<2> mode2In;
+    input stream float<2> dryIn;
+    output stream float<2> out;
+
+    input event int mode;
+    input event float mix;
+
+    float targetMode = 0.0f;
+    float modeBlend = 0.0f;
+    float modeAlpha = 0.0014f;
+
+    float targetMix = 1.0f;
+    float smoothMix = 1.0f;
+    float mixAlpha = 0.002f;
+
+    event mode (int v)  { targetMode = (v > 0) ? 1.0f : 0.0f; }
+    event mix (float v) { targetMix = BarberpoleDSP::clampf(v, 0.0f, 1.0f); }
+
+    void init()
+    {
+        float sr = float(processor.frequency);
+        if (sr <= 0.0f)
+            sr = 48000.0f;
+
+        modeAlpha = 1.0f - exp(-1.0f / (0.015f * sr));
+        mixAlpha  = 1.0f - exp(-1.0f / (0.010f * sr));
+    }
+
+    void main()
+    {
+        loop
+        {
+            modeBlend += modeAlpha * (targetMode - modeBlend);
+            smoothMix += mixAlpha * (targetMix - smoothMix);
+
+            float<2> m1 = mode1In;
+            float<2> m2 = mode2In;
+            float<2> dry = dryIn;
+
+            // Mode 0: Normalized phaser summing for maximum dry/wet notch cancellation
+            float<2> yMode0 = (dry + smoothMix * m1) / (1.0f + smoothMix);
+
+            // Mode 1: Already blended inside STFT transfer function for phase-coherent notches
+            float<2> yMode1 = m2;
+
+            float<2> y = yMode0 + modeBlend * (yMode1 - yMode0);
+
+            out <- y;
+            advance();
+        }
+    }
+}

@@ -1,0 +1,16 @@
+{
+    "CmajorVersion": 1,
+    "ID": "com.dsp.sheppardscomb",
+    "version": "1.1.0",
+    "name": "Sheppard's Comb",
+    "description": "Dual-mode Shepard-Wrapped All-Pass Barberpole Phaser & Pitch-Stable Spectral Flanger with Cutoff, Width & Tilt",
+    "category": "effect",
+    "manufacturer": "DSP Engineering",
+    "isInstrument": false,
+    "source": "Shepard's Comb.cmajor",
+    "view": {
+        "src": "index.js",
+        "width": 760,
+        "height": 440
+    }
+}
